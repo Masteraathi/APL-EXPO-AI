@@ -1,4 +1,7 @@
 const state = {
+  authenticated: false,
+  user: null,
+  isDefaultPasscode: false,
   bootstrap: null,
   health: null,
   enquiries: [],
@@ -18,6 +21,7 @@ const state = {
   calendarYear: 2026,
   calendarMonth: 10, // 0-indexed -> November 2026
   webcamStream: null,
+  editingCategoryId: '',
   editingSalespersonId: '',
 };
 
@@ -41,17 +45,66 @@ function showToast(message) {
   showToast._timer = setTimeout(() => toast.classList.add('hidden'), 3200);
 }
 
+function setAuthenticatedState(authenticated, user = null, isDefaultPasscode = false) {
+  state.authenticated = Boolean(authenticated);
+  state.user = authenticated ? user : null;
+  state.isDefaultPasscode = Boolean(isDefaultPasscode);
+
+  const authGate = $('#authGate');
+  const appShell = $('#appShell');
+  const loginError = $('#loginError');
+
+  if (state.authenticated) {
+    if (loginError) loginError.classList.add('hidden');
+    authGate.classList.add('hidden');
+    appShell.classList.remove('hidden');
+    appShell.removeAttribute('aria-hidden');
+    $('#sidebarUserLabel').textContent = `Signed in: ${user?.username || 'admin'}`;
+    if ($('#authNewUsername') && user?.username) {
+      $('#authNewUsername').value = user.username;
+    }
+    if ($('#passcodeStatusBadge')) {
+      $('#passcodeStatusBadge').textContent = state.isDefaultPasscode
+        ? 'Default Passcode Active'
+        : 'Custom Passcode';
+    }
+  } else {
+    state.bootstrap = null;
+    state.enquiries = [];
+    state.dashboard = null;
+    if ($('#enquiriesTableWrap')) $('#enquiriesTableWrap').innerHTML = '';
+    if ($('#enquiriesMobileList')) $('#enquiriesMobileList').innerHTML = '';
+    if ($('#dashboardKpiGrid')) $('#dashboardKpiGrid').innerHTML = '';
+    if ($('#leadDrawerBackdrop')) $('#leadDrawerBackdrop').classList.add('hidden');
+    closeWebcamModal();
+    appShell.classList.add('hidden');
+    appShell.setAttribute('aria-hidden', 'true');
+    authGate.classList.remove('hidden');
+  }
+}
+
 async function api(url, options = {}) {
   const savedSheetUrl = localStorage.getItem('apl_sheets_webhook_url') || '';
   const extraHeaders = savedSheetUrl ? { 'X-Sheets-Webhook-Url': savedSheetUrl } : {};
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...extraHeaders, ...(options.headers || {}) },
     ...options,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !url.startsWith('/api/auth/')) {
+    setAuthenticatedState(false, null, state.isDefaultPasscode);
+    if ($('#loginErrorText')) {
+      $('#loginErrorText').textContent = data.error || 'Session expired. Please sign in again.';
+      $('#loginError').classList.remove('hidden');
+    }
+  }
   if (!res.ok) {
     const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = data.code;
     err.errors = data.errors;
+    err.duplicate = data.duplicate;
     throw err;
   }
   return data;
@@ -82,9 +135,68 @@ function resetCaptureTimer() {
   $('#captureTimerPill').classList.remove('over-target');
 }
 
+const THEME_STORAGE_KEY = 'apl_theme';
+const THEMES = {
+  light: 'light',
+  dark: 'dark',
+};
+
+function applyTheme(themeName) {
+  const resolved = themeName === THEMES.dark ? THEMES.dark : THEMES.light;
+  document.documentElement.dataset.theme = resolved;
+  state.theme = resolved;
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, resolved);
+  } catch {
+    // ignore storage restriction
+  }
+
+  const nextLabel = resolved === THEMES.dark ? 'Light' : 'Dark';
+  const sunSvg =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+  const moonSvg =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+
+  $$('[data-theme-toggle]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(resolved === THEMES.dark));
+    btn.setAttribute('title', `Switch to ${nextLabel.toLowerCase()} theme`);
+    const iconEl = btn.querySelector('.theme-icon');
+    const labelEl = btn.querySelector('.theme-label');
+    if (iconEl) iconEl.innerHTML = resolved === THEMES.dark ? sunSvg : moonSvg;
+    if (labelEl) labelEl.textContent = nextLabel;
+  });
+}
+
+function initTheme() {
+  let saved = '';
+  try {
+    saved = localStorage.getItem(THEME_STORAGE_KEY) || '';
+  } catch {
+    saved = '';
+  }
+  if (!saved && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+    saved = THEMES.dark;
+  }
+  applyTheme(saved === THEMES.dark ? THEMES.dark : THEMES.light);
+}
+
+function toggleTheme() {
+  applyTheme(state.theme === THEMES.dark ? THEMES.light : THEMES.dark);
+}
+
 function switchView(viewName) {
+  const prevView = state.activeView;
   state.activeView = viewName;
-  $$('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
+  $$('.view').forEach((v) => {
+    const isTarget = v.id === `view-${viewName}`;
+    v.classList.remove('active', 'view-animate');
+    if (isTarget) {
+      if (prevView !== viewName) {
+        void v.offsetWidth; // restart page transition animation cleanly
+      }
+      v.classList.add('active', 'view-animate');
+    }
+  });
   $$('[data-nav]').forEach((btn) =>
     btn.classList.toggle('active', btn.dataset.nav === viewName)
   );
@@ -579,8 +691,7 @@ function resetCaptureForm({ keepBanner = false } = {}) {
   resetCaptureTimer();
 }
 
-async function handleSaveEnquiry(e) {
-  e.preventDefault();
+async function submitEnquiry(duplicateAction = '') {
   clearFormErrors();
 
   const expoName = state.bootstrap?.fixedExpoName || 'IMTEX-2027';
@@ -606,14 +717,15 @@ async function handleSaveEnquiry(e) {
     tentativeVisitDate: $('#tentativeVisitDate').value,
     assignedSalespersonId: $('#assignedSalespersonId').value,
     followUpRemarks: $('#followUpRemarks').value.trim(),
+    ...(duplicateAction ? { duplicateAction } : {}),
   };
 
   const btn = $('#saveEnquiryBtn');
   btn.disabled = true;
-  btn.textContent = 'Saving...';
+  btn.textContent = duplicateAction === 'merge' ? 'Merging...' : 'Saving...';
 
   try {
-    const { enquiry, googleSheetsSync } = await api('/api/enquiries', {
+    const { enquiry, merged, googleSheetsSync } = await api('/api/enquiries', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
@@ -625,7 +737,7 @@ async function handleSaveEnquiry(e) {
       : googleSheetsSync?.configured
       ? ` · Sheet Sync Warning: ${googleSheetsSync.message}`
       : '';
-    $('#savedIdLabel').textContent = `Saved ${enquiry.enquiryId} — ${enquiry.companyName}`;
+    $('#savedIdLabel').textContent = `${merged ? 'Merged into' : 'Saved'} ${enquiry.enquiryId} — ${enquiry.companyName}`;
     $('#savedSummaryText').textContent = `Status: ${enquiry.enquiryStatus} · Priority: ${enquiry.visitPriority}${
       state.timerSeconds > 0 ? ` · Captured in ${elapsed}` : ''
     }${sheetNote}`;
@@ -634,12 +746,20 @@ async function handleSaveEnquiry(e) {
     await refreshBootstrapAndCount();
     resetCaptureForm({ keepBanner: true });
     showToast(
-      googleSheetsSync?.synced
+      merged
+        ? `Merged update into ${enquiry.enquiryId} (no duplicate created)`
+        : googleSheetsSync?.synced
         ? `Saved ${enquiry.enquiryId} & synced to Google Sheet`
         : `Enquiry ${enquiry.enquiryId} saved`
     );
   } catch (err) {
-    if (err.errors) {
+    if (err.status === 409 && err.code === 'DUPLICATE_ENQUIRY' && err.duplicate) {
+      state.duplicateMatches = [err.duplicate];
+      const m = err.duplicate;
+      $('#duplicateAlertText').textContent = `Blocked duplicate: matches ${m.enquiryId} (${m.companyName}, status: ${m.enquiryStatus}) on ${m.matchedOn.join(', ')}. Click "Merge into Existing" to update it without redundancy.`;
+      $('#duplicateAlert').classList.remove('hidden');
+      showToast(err.message);
+    } else if (err.errors) {
       showFormErrors(err.errors);
       showToast('Please review highlighted fields before saving.');
     } else {
@@ -649,6 +769,11 @@ async function handleSaveEnquiry(e) {
     btn.disabled = false;
     btn.textContent = 'Save Enquiry';
   }
+}
+
+async function handleSaveEnquiry(e) {
+  e.preventDefault();
+  await submitEnquiry('');
 }
 
 /* ---------- VIEW 2: ENQUIRIES LIST & DRAWER ---------- */
@@ -1353,19 +1478,42 @@ async function loadMastersView() {
 }
 
 function renderMastersLists() {
-  $('#masterCategoriesList').innerHTML = state.bootstrap.categories
-    .map(
-      (cat) => `<div class="master-row ${cat.active ? '' : 'inactive'}">
-        <div>
-          <strong>${escapeHtml(cat.name)}</strong>
-          <div class="small muted">${escapeHtml(cat.description || '')}</div>
-        </div>
-        <button type="button" class="btn btn-outline btn-sm" data-toggle-cat="${escapeHtml(cat.id)}" data-active="${!cat.active}">
-          ${cat.active ? 'Disable' : 'Enable'}
-        </button>
-      </div>`
-    )
-    .join('');
+  const categories = state.bootstrap.categories || [];
+  if (!categories.length) {
+    $('#masterCategoriesList').innerHTML =
+      '<div class="muted small" style="padding:10px 0;">No product categories added yet. Add a category above.</div>';
+  } else {
+    $('#masterCategoriesList').innerHTML = categories
+      .map((cat) => {
+        if (state.editingCategoryId === cat.id) {
+          return `<form class="master-row master-edit-row" data-cat-edit-form="${escapeHtml(cat.id)}">
+            <div class="master-edit-grid">
+              <input type="text" name="name" value="${escapeHtml(cat.name)}" placeholder="Category name" required />
+              <input type="text" name="description" value="${escapeHtml(cat.description || '')}" placeholder="Description (optional)" />
+            </div>
+            <div class="master-row-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Save</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-cancel-edit-cat>Cancel</button>
+            </div>
+          </form>`;
+        }
+
+        return `<div class="master-row ${cat.active ? '' : 'inactive'}">
+          <div>
+            <strong>${escapeHtml(cat.name)}</strong>
+            <div class="small muted">${escapeHtml(cat.description || '')}</div>
+          </div>
+          <div class="master-row-actions">
+            <button type="button" class="btn btn-outline btn-sm" data-edit-cat="${escapeHtml(cat.id)}">Edit</button>
+            <button type="button" class="btn btn-outline btn-sm" data-toggle-cat="${escapeHtml(cat.id)}" data-active="${!cat.active}">
+              ${cat.active ? 'Disable' : 'Enable'}
+            </button>
+            <button type="button" class="btn btn-danger-outline btn-sm" data-delete-cat="${escapeHtml(cat.id)}">Remove</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
 
   const team = state.bootstrap.salesTeam || [];
   if (!team.length) {
@@ -1467,6 +1615,12 @@ async function refreshBootstrapAndCount() {
 function wireEvents() {
   // Navigation
   document.addEventListener('click', (e) => {
+    const themeBtn = e.target.closest('[data-theme-toggle]');
+    if (themeBtn) {
+      toggleTheme();
+      return;
+    }
+
     const navBtn = e.target.closest('[data-nav]');
     if (navBtn) {
       switchView(navBtn.dataset.nav);
@@ -1546,6 +1700,52 @@ function wireEvents() {
       return;
     }
 
+    const editCat = e.target.closest('[data-edit-cat]');
+    if (editCat) {
+      state.editingCategoryId = editCat.dataset.editCat;
+      renderMastersLists();
+      return;
+    }
+
+    if (e.target.closest('[data-cancel-edit-cat]')) {
+      state.editingCategoryId = '';
+      renderMastersLists();
+      return;
+    }
+
+    const deleteCat = e.target.closest('[data-delete-cat]');
+    if (deleteCat) {
+      if (!deleteCat.dataset.armed) {
+        deleteCat.dataset.armed = '1';
+        deleteCat.textContent = 'Confirm?';
+        deleteCat.classList.remove('btn-danger-outline');
+        deleteCat.classList.add('btn-danger');
+        setTimeout(() => {
+          if (deleteCat.isConnected && deleteCat.dataset.armed === '1') {
+            delete deleteCat.dataset.armed;
+            deleteCat.textContent = 'Remove';
+            deleteCat.classList.remove('btn-danger');
+            deleteCat.classList.add('btn-danger-outline');
+          }
+        }, 4000);
+        return;
+      }
+      const catId = deleteCat.dataset.deleteCat;
+      const deletedObj = state.bootstrap?.categories?.find((c) => c.id === catId);
+      api(`/api/master/categories/${encodeURIComponent(catId)}`, {
+        method: 'DELETE',
+      })
+        .then(() => {
+          if (deletedObj) state.selectedCategories.delete(deletedObj.name);
+          if (state.editingCategoryId === catId) state.editingCategoryId = '';
+          showToast('Product category removed');
+          return refreshBootstrapAndCount();
+        })
+        .then(() => loadMastersView())
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
     const toggleCat = e.target.closest('[data-toggle-cat]');
     if (toggleCat) {
       api(`/api/master/categories/${encodeURIComponent(toggleCat.dataset.toggleCat)}`, {
@@ -1613,6 +1813,35 @@ function wireEvents() {
   });
 
   document.addEventListener('submit', async (e) => {
+    const catEditForm = e.target.closest('[data-cat-edit-form]');
+    if (catEditForm) {
+      e.preventDefault();
+      const id = catEditForm.dataset.catEditForm;
+      const prevObj = state.bootstrap?.categories?.find((c) => c.id === id);
+      const fd = new FormData(catEditForm);
+      const nextName = String(fd.get('name') || '').trim();
+      try {
+        await api(`/api/master/categories/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            name: nextName,
+            description: String(fd.get('description') || '').trim(),
+          }),
+        });
+        if (prevObj && state.selectedCategories.has(prevObj.name) && prevObj.name !== nextName) {
+          state.selectedCategories.delete(prevObj.name);
+          state.selectedCategories.add(nextName);
+        }
+        state.editingCategoryId = '';
+        showToast('Product category updated');
+        await refreshBootstrapAndCount();
+        await loadMastersView();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
     const spEditForm = e.target.closest('[data-sp-edit-form]');
     if (!spEditForm) return;
     e.preventDefault();
@@ -1672,6 +1901,9 @@ function wireEvents() {
     if (state.duplicateMatches.length) {
       openLeadDrawer(state.duplicateMatches[0].enquiryId);
     }
+  });
+  $('#mergeDuplicateBtn').addEventListener('click', () => {
+    submitEnquiry('merge');
   });
 
   ['mobile', 'email', 'companyName'].forEach((id) => {
@@ -1857,11 +2089,96 @@ function wireEvents() {
     setCardPreview('front', dataUrl);
     await runCardExtraction();
   });
+
+  // Authentication Gate & Session Controls
+  $('#toggleLoginPasscodeBtn').addEventListener('click', () => {
+    const input = $('#loginPasscode');
+    const isPassword = input.type === 'password';
+    input.type = isPassword ? 'text' : 'password';
+    $('#toggleLoginPasscodeBtn').textContent = isPassword ? 'Hide' : 'Show';
+  });
+
+  $('#loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const loginBtn = $('#loginSubmitBtn');
+    const errBox = $('#loginError');
+    errBox.classList.add('hidden');
+    loginBtn.disabled = true;
+    loginBtn.textContent = 'Signing in...';
+
+    try {
+      const resp = await api('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: $('#loginUsername').value.trim(),
+          passcode: $('#loginPasscode').value,
+        }),
+      });
+      $('#loginPasscode').value = '';
+      setAuthenticatedState(true, resp.user, resp.isDefaultPasscode);
+      await refreshBootstrapAndCount();
+      $('#enquiryDate').value = todayIso();
+      setPriority('MEDIUM');
+      switchView('capture');
+      showToast(`Signed in as ${resp.user.username}`);
+    } catch (err) {
+      $('#loginErrorText').textContent = err.message || 'Invalid username or passcode.';
+      errBox.classList.remove('hidden');
+    } finally {
+      loginBtn.disabled = false;
+      loginBtn.textContent = 'Sign In to Workspace';
+    }
+  });
+
+  const handleLogout = async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear client gate regardless
+    }
+    resetCaptureForm();
+    setAuthenticatedState(false, null, state.isDefaultPasscode);
+    showToast('Signed out');
+    $('#loginUsername').focus();
+  };
+  $('#logoutBtn').addEventListener('click', handleLogout);
+  $('#mobileLogoutBtn').addEventListener('click', handleLogout);
+
+  $('#changePasscodeForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const resp = await api('/api/auth/change-passcode', {
+        method: 'POST',
+        body: JSON.stringify({
+          newUsername: $('#authNewUsername').value.trim(),
+          currentPasscode: $('#authCurrentPasscode').value,
+          newPasscode: $('#authNewPasscode').value,
+        }),
+      });
+      $('#authCurrentPasscode').value = '';
+      $('#authNewPasscode').value = '';
+      setAuthenticatedState(true, resp.user, false);
+      showToast('Team login credentials updated');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
 (async function init() {
+  initTheme();
   wireEvents();
-  await refreshBootstrapAndCount();
-  $('#enquiryDate').value = todayIso();
-  setPriority('MEDIUM');
+  try {
+    const me = await api('/api/auth/me');
+    if (me.authenticated) {
+      setAuthenticatedState(true, me.user, me.isDefaultPasscode);
+      await refreshBootstrapAndCount();
+      $('#enquiryDate').value = todayIso();
+      setPriority('MEDIUM');
+    } else {
+      setAuthenticatedState(false, null, me.isDefaultPasscode);
+    }
+  } catch {
+    setAuthenticatedState(false, null, false);
+  }
 })();

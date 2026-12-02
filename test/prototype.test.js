@@ -8,12 +8,16 @@ const { createRequestHandler } = require('../local-dev/server');
 const { buildSafeMergeResult } = require('../local-dev/geminiExtractor');
 const { analyzeCardOcr } = require('../local-dev/cardAnalyzer');
 
-function invokeHandler(handler, method, url, bodyObj) {
+function invokeHandler(handler, method, url, bodyObj, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const req = new PassThrough();
     req.method = method;
     req.url = url;
-    req.headers = { host: 'localhost:3080', 'content-type': 'application/json' };
+    req.headers = {
+      host: 'localhost:3080',
+      'content-type': 'application/json',
+      ...extraHeaders,
+    };
 
     const chunks = [];
     let statusCode = 200;
@@ -47,13 +51,34 @@ function invokeHandler(handler, method, url, bodyObj) {
   });
 }
 
-function withTempApp(fn, { sheetsFetch } = {}) {
+function withTempApp(fn, { sheetsFetch, autoLogin = true } = {}) {
   return async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apl-expo-ai-test-'));
     const { handler, store } = createAppServerForTest(tempDir, sheetsFetch);
-    const request = (method, url, body) => invokeHandler(handler, method, url, body);
+    let cookie = '';
+    const request = async (method, url, body, hdrs = {}) => {
+      const mergedHeaders = cookie ? { cookie, ...hdrs } : hdrs;
+      const res = await invokeHandler(handler, method, url, body, mergedHeaders);
+      const setCookie = res.headers['Set-Cookie'] || res.headers['set-cookie'];
+      if (setCookie) {
+        const pair = String(Array.isArray(setCookie) ? setCookie[0] : setCookie).split(';')[0];
+        if (pair.endsWith('=')) {
+          cookie = '';
+        } else {
+          cookie = pair;
+        }
+      }
+      return res;
+    };
+    const login = async (username = 'admin', passcode = 'apl2027') => {
+      return request('POST', '/api/auth/login', { username, passcode });
+    };
     try {
-      await fn({ request, tempDir, store });
+      if (autoLogin) {
+        const loginRes = await login();
+        assert.equal(loginRes.status, 200);
+      }
+      await fn({ request, rawRequest: (m, u, b, h) => invokeHandler(handler, m, u, b, h), login, tempDir, store });
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -64,20 +89,86 @@ function createAppServerForTest(dataDir, sheetsFetch) {
   return createRequestHandler({ dataDir, sheetsFetch });
 }
 
-test('serves web UI and reports health without leaking API keys', withTempApp(async ({ request, tempDir }) => {
-  const htmlRes = await request('GET', '/');
+test('serves login-gated web UI and rejects unauthenticated API access', withTempApp(async ({ rawRequest, request, login, tempDir }) => {
+  const htmlRes = await rawRequest('GET', '/');
   assert.equal(htmlRes.status, 200);
   assert.match(htmlRes.text, /APL EXPO AI/);
+  assert.match(htmlRes.text, /id="authGate"/);
+  assert.match(htmlRes.text, /id="appShell" class="app-shell hidden"/);
+  assert.match(htmlRes.text, /data-theme="light"/);
+  assert.match(htmlRes.text, /data-theme-toggle/);
+  assert.equal(/First-time access:/i.test(htmlRes.text), false);
 
-  const cssRes = await request('GET', '/styles.css');
+  const cssRes = await rawRequest('GET', '/styles.css');
   assert.equal(cssRes.status, 200);
   assert.match(cssRes.text, /--navy/);
+  assert.match(cssRes.text, /\[data-theme="light"\]/);
+  assert.match(cssRes.text, /\[data-theme="dark"\]/);
+  assert.match(cssRes.text, /@keyframes viewEnter/);
 
-  const healthRes = await request('GET', '/api/health');
+  const healthRes = await rawRequest('GET', '/api/health');
   assert.equal(healthRes.status, 200);
   const health = healthRes.json();
   assert.equal(health.ok, true);
+  assert.equal(health.authenticated, false);
   assert.equal('geminiApiKey' in health, false);
+
+  // Protected API routes must reject unauthenticated requests
+  for (const [m, u] of [
+    ['GET', '/api/bootstrap'],
+    ['GET', '/api/enquiries'],
+    ['GET', '/api/dashboard'],
+    ['GET', '/api/export/csv?table=EXPO_ENQUIRIES'],
+    ['POST', '/api/master/sales-team'],
+  ]) {
+    const unauth = await rawRequest(m, u, m === 'POST' ? { name: 'Blocked' } : undefined);
+    assert.equal(unauth.status, 401, `${m} ${u} should require auth`);
+  }
+
+  // Wrong passcode fails
+  const badLogin = await request('POST', '/api/auth/login', { username: 'admin', passcode: 'wrong123' });
+  assert.equal(badLogin.status, 401);
+
+  // Valid login issues HttpOnly cookie and unlocks protected endpoints
+  const goodLogin = await login('admin', 'apl2027');
+  assert.equal(goodLogin.status, 200);
+  assert.equal(goodLogin.json().authenticated, true);
+  assert.match(String(goodLogin.headers['Set-Cookie']), /HttpOnly/);
+
+  const bootAfter = await request('GET', '/api/bootstrap');
+  assert.equal(bootAfter.status, 200);
+
+  // Capture old cookie before changing passcode
+  const oldCookieRes = await request('GET', '/api/auth/me');
+  assert.equal(oldCookieRes.json().authenticated, true);
+
+  // Change passcode -> updates credentials and invalidates older sessions
+  const oldReqRes = await login('admin', 'apl2027');
+  const staleCookie = String(oldReqRes.headers['Set-Cookie']).split(';')[0];
+
+  const changeRes = await request('POST', '/api/auth/change-passcode', {
+    currentPasscode: 'apl2027',
+    newPasscode: 'NewExpo#2027',
+    newUsername: 'expo-lead',
+  });
+  assert.equal(changeRes.status, 200);
+  assert.equal(changeRes.json().user.username, 'expo-lead');
+  assert.equal(changeRes.json().isDefaultPasscode, false);
+
+  // Stale session cookie from before passcode change is rejected
+  const staleCheck = await rawRequest('GET', '/api/enquiries', undefined, { cookie: staleCookie });
+  assert.equal(staleCheck.status, 401);
+
+  // Logout clears access
+  const logoutRes = await request('POST', '/api/auth/logout', {});
+  assert.equal(logoutRes.status, 200);
+  const afterLogout = await request('GET', '/api/enquiries');
+  assert.equal(afterLogout.status, 401);
+
+  // Login with new credentials succeeds
+  const relogin = await login('expo-lead', 'NewExpo#2027');
+  assert.equal(relogin.status, 200);
+  assert.equal((await request('GET', '/api/enquiries')).status, 200);
 
   for (const name of [
     'EXPO_ENQUIRIES.csv',
@@ -87,7 +178,7 @@ test('serves web UI and reports health without leaking API keys', withTempApp(as
   ]) {
     assert.equal(fs.existsSync(path.join(tempDir, name)), true, `${name} should exist`);
   }
-}));
+}, { autoLogin: false }));
 
 test('card analyzer parses spatial OCR lines, PIN state, phones, and industrial categories', () => {
   const analysis = analyzeCardOcr({
@@ -295,6 +386,27 @@ test('starts with zero example queries and updates follow-up history, dashboard 
   assert.equal(catRes.status, 201);
   const { category } = catRes.json();
   assert.equal(category.active, true);
+
+  // Edit category name & description, and block duplicate rename
+  const catPatch = await request('PATCH', `/api/master/categories/${category.id}`, {
+    name: 'Synthetic Quench Polymers',
+    description: 'Updated polymer quenchants',
+  });
+  assert.equal(catPatch.status, 200);
+  assert.equal(catPatch.json().category.name, 'Synthetic Quench Polymers');
+  assert.equal(catPatch.json().category.description, 'Updated polymer quenchants');
+
+  const catDupPatch = await request('PATCH', `/api/master/categories/${category.id}`, {
+    name: 'Industrial Lubricants',
+  });
+  assert.equal(catDupPatch.status, 409);
+
+  // Remove category and confirm cleanup
+  const catDel = await request('DELETE', `/api/master/categories/${category.id}`);
+  assert.equal(catDel.status, 200);
+  assert.equal(catDel.json().deletedId, category.id);
+  const catCsv = await request('GET', '/api/export/csv?table=PRODUCT_CATEGORIES');
+  assert.equal(catCsv.text.includes('Synthetic Quench Polymers'), false);
 }));
 
 test('persists cardVerified flag, syncs enquiries by field columns to Google Sheet, and removes enquiries', async () => {
@@ -548,34 +660,176 @@ test('runs real raster PNG OCR through Windows OCR + Card NLP Analyzer', withTem
 
 test('handles Vercel rewritten URLs, pre-parsed req.body, and client-OCR input', async () => {
   const vercelHandler = require('../api/index');
-  let status = 0;
-  let body = '';
-  const mockReq = {
-    method: 'POST',
-    url: '/api/index.js?__path=/api/extract-card',
-    headers: { host: 'apl-expo-ai.vercel.app' },
-    body: {
+  const runVercel = async (method, url, bodyObj, headers = {}) => {
+    let status = 0;
+    let body = '';
+    let resHeaders = {};
+    const mockReq = {
+      method,
+      url,
+      headers: { host: 'apl-expo-ai.vercel.app', ...headers },
+      body: bodyObj,
+    };
+    const mockRes = {
+      writeHead(code, hdrs = {}) {
+        status = code;
+        resHeaders = hdrs;
+      },
+      end(chunk) {
+        body += chunk ? chunk.toString() : '';
+      },
+    };
+    await vercelHandler(mockReq, mockRes);
+    return { status, headers: resHeaders, text: body, json: () => JSON.parse(body) };
+  };
+
+  // Unauthenticated Vercel API call is blocked
+  const unauthRes = await runVercel('POST', '/api/index.js?__path=/api/extract-card', {
+    clientOcrText: 'TEST',
+  });
+  assert.equal(unauthRes.status, 401);
+
+  const loginRes = await runVercel('POST', '/api/index.js?__path=/api/auth/login', {
+    username: 'admin',
+    passcode: 'apl2027',
+  });
+  assert.equal(loginRes.status, 200);
+  const cookie = String(loginRes.headers['Set-Cookie']).split(';')[0];
+
+  const res = await runVercel(
+    'POST',
+    '/api/index.js?__path=/api/extract-card',
+    {
       clientOcrText:
         'SIGMA PRECISION TOOLS PVT LTD\nNeha Deshpande\nProcurement Manager\nM: +91 98230 11223\nE: neha@sigmatools.in\nMIDC Waluj, Aurangabad 431136',
     },
-  };
-  const mockRes = {
-    writeHead(code) {
-      status = code;
-    },
-    end(chunk) {
-      body += chunk ? chunk.toString() : '';
-    },
-  };
-
-  await vercelHandler(mockReq, mockRes);
-  assert.equal(status, 200);
-  const parsed = JSON.parse(body);
+    { cookie }
+  );
+  assert.equal(res.status, 200);
+  const parsed = res.json();
   assert.equal(parsed.extractionSource, 'browser-ocr-nlp');
   assert.equal(parsed.extracted.companyName, 'SIGMA PRECISION TOOLS PVT LTD');
   assert.equal(parsed.extracted.contactPerson, 'Neha Deshpande');
   assert.equal(parsed.extracted.stateRegion, 'Maharashtra');
 });
+
+test('avoids data redundancy via normalized storage, image deduplication, and duplicate blocking/merging', withTempApp(async ({ request, tempDir }) => {
+  const sp1 = await request('POST', '/api/master/sales-team', {
+    name: 'Ananya Kulkarni',
+    email: 'ananya@apllubes.in',
+    phone: '+91 98220 12345',
+    region: 'Maharashtra',
+  });
+  assert.equal(sp1.status, 201);
+  const spId = sp1.json().salesperson.id;
+
+  // Duplicate salesperson by email or phone must be blocked
+  const dupSpEmail = await request('POST', '/api/master/sales-team', {
+    name: 'Another Name',
+    email: 'ANANYA@apllubes.in',
+    phone: '+91 99999 88888',
+    region: 'Gujarat',
+  });
+  assert.equal(dupSpEmail.status, 409);
+
+  const dupSpPhone = await request('POST', '/api/master/sales-team', {
+    name: 'Another Name',
+    email: 'other@apllubes.in',
+    phone: '9822012345',
+    region: 'Gujarat',
+  });
+  assert.equal(dupSpPhone.status, 409);
+
+  const sharedCardImg =
+    'data:image/svg+xml;base64,' +
+    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="60"></svg>').toString('base64');
+
+  const create1 = await request('POST', '/api/enquiries', {
+    enquiryDate: '2027-01-22',
+    companyName: 'Orion CNC Works',
+    contactPerson: 'Vikram Rao',
+    mobile: '+91 98450 55555',
+    email: 'vikram@orioncnc.in',
+    frontCardImage: sharedCardImg,
+    productCategories: ['Industrial Lubricants'],
+    visitPriority: 'MEDIUM',
+    assignedSalespersonId: spId,
+  });
+  assert.equal(create1.status, 201);
+  const enq1Id = create1.json().enquiry.enquiryId;
+
+  // Duplicate enquiry with same mobile/email is blocked by default (409)
+  const dupEnq = await request('POST', '/api/enquiries', {
+    enquiryDate: '2027-01-23',
+    companyName: 'Orion CNC Works',
+    contactPerson: 'Vikram Rao',
+    mobile: '9845055555',
+    email: 'vikram@orioncnc.in',
+    productCategories: ['Metalworking Fluids'],
+    visitPriority: 'HIGH',
+  });
+  assert.equal(dupEnq.status, 409);
+  assert.equal(dupEnq.json().code, 'DUPLICATE_ENQUIRY');
+
+  // Merge updates existing enquiry without creating a second record
+  const mergeRes = await request('POST', '/api/enquiries', {
+    enquiryDate: '2027-01-23',
+    companyName: 'Orion CNC Works',
+    contactPerson: 'Vikram Rao',
+    mobile: '9845055555',
+    email: 'vikram@orioncnc.in',
+    productCategories: ['Metalworking Fluids'],
+    visitPriority: 'HIGH',
+    followUpRemarks: 'Second booth visit requesting coolant quote',
+    duplicateAction: 'merge',
+  });
+  assert.equal(mergeRes.status, 200);
+  assert.equal(mergeRes.json().merged, true);
+  assert.equal(mergeRes.json().enquiry.enquiryId, enq1Id);
+  assert.equal(mergeRes.json().enquiry.visitPriority, 'HIGH');
+  assert.deepEqual(
+    mergeRes.json().enquiry.productCategories,
+    ['Industrial Lubricants', 'Metalworking Fluids']
+  );
+
+  // Second distinct enquiry reusing the exact same image shares the deduplicated blob in db.json
+  const create2 = await request('POST', '/api/enquiries', {
+    enquiryDate: '2027-01-24',
+    companyName: 'Delta Auto Gears',
+    contactPerson: 'Meera Nair',
+    mobile: '+91 98450 66666',
+    email: 'meera@deltaauto.in',
+    frontCardImage: sharedCardImg,
+    productCategories: ['Automotive Lubricants'],
+    visitPriority: 'LOW',
+    assignedSalespersonId: spId,
+  });
+  assert.equal(create2.status, 201);
+  const enq2Id = create2.json().enquiry.enquiryId;
+
+  const rawDb = JSON.parse(fs.readFileSync(path.join(tempDir, 'db.json'), 'utf8'));
+  assert.equal(rawDb.enquiries.length, 2);
+  assert.equal(Object.keys(rawDb.cardImages).length, 1, 'Identical image should be stored only once');
+  assert.equal('expos' in rawDb, false, 'Redundant expos array should not be stored');
+  for (const rawEnq of rawDb.enquiries) {
+    assert.equal('assignedSalesperson' in rawEnq, false, 'Redundant salesperson name should not be stored');
+    assert.equal('productCategories' in rawEnq, false, 'Redundant category strings should not be stored');
+    assert.equal('frontCardImage' in rawEnq, false, 'Inline base64 image should not be duplicated in enquiry');
+    assert.ok(Array.isArray(rawEnq.productCategoryIds) && rawEnq.productCategoryIds.length > 0);
+    assert.ok(rawEnq.frontCardImageId);
+  }
+
+  // Updating salesperson name reflects dynamically without stale stored names
+  await request('PATCH', `/api/master/sales-team/${spId}`, { name: 'Ananya K. Kulkarni' });
+  const fetched = (await request('GET', `/api/enquiries/${enq1Id}`)).json().enquiry;
+  assert.equal(fetched.assignedSalesperson, 'Ananya K. Kulkarni');
+
+  // Deleting both enquiries garbage-collects unreferenced cardImages
+  await request('DELETE', `/api/enquiries/${enq1Id}`);
+  await request('DELETE', `/api/enquiries/${enq2Id}`);
+  const afterDeleteDb = JSON.parse(fs.readFileSync(path.join(tempDir, 'db.json'), 'utf8'));
+  assert.equal(Object.keys(afterDeleteDb.cardImages).length, 0);
+}));
 
 test('reads dark-background visiting card via multi-pass inverted high-contrast OCR', withTempApp(async ({ request }) => {
   const { execFileSync } = require('node:child_process');

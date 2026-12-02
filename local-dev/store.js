@@ -1,14 +1,20 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   ENQUIRY_STATUSES,
   VISIT_PRIORITIES,
   DEFAULT_CATEGORIES,
   DEFAULT_SALES_TEAM,
   FIXED_EXPO_NAME,
-  DEFAULT_EXPOS,
   SEED_ENQUIRIES,
+  AUTH_USERNAME,
+  AUTH_PASSCODE,
+  AUTH_SECRET,
 } = require('./config');
+const { hashPasscode, verifyPasscode } = require('./authService');
+
+const PRIORITY_RANK = { HIGH: 3, MEDIUM: 2, LOW: 1 };
 
 function csvEscape(value) {
   if (value === null || value === undefined) return '';
@@ -49,6 +55,31 @@ function isValidMobile(mobile) {
   return digits.length >= 8 && digits.length <= 15;
 }
 
+function createDefaultAuthRecord() {
+  const { salt, hash } = hashPasscode(AUTH_PASSCODE);
+  const isDefault = !process.env.AUTH_PASSCODE && AUTH_PASSCODE === 'apl2027';
+  return {
+    username: String(AUTH_USERNAME || 'admin').trim() || 'admin',
+    salt,
+    passcodeHash: hash,
+    version: 1,
+    isDefault,
+    sessionSecret: AUTH_SECRET || crypto.randomBytes(32).toString('hex'),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function hashImageDataUrl(dataUrl) {
+  return (
+    'img_' +
+    crypto
+      .createHash('sha256')
+      .update(String(dataUrl))
+      .digest('hex')
+      .slice(0, 16)
+  );
+}
+
 class ExpoStore {
   constructor(dataDir) {
     this.dataDir = dataDir;
@@ -62,16 +93,252 @@ class ExpoStore {
       const initial = {
         categories: JSON.parse(JSON.stringify(DEFAULT_CATEGORIES)),
         salesTeam: JSON.parse(JSON.stringify(DEFAULT_SALES_TEAM)),
-        expos: [...DEFAULT_EXPOS],
+        cardImages: {},
         enquiries: JSON.parse(JSON.stringify(SEED_ENQUIRIES)),
+        auth: createDefaultAuthRecord(),
         settings: {
           sheetsWebhookUrl: '',
         },
       };
       this.writeState(initial);
     } else {
-      this.syncCsvFiles(this.readState());
+      const raw = this.readRawState();
+      let dirty = false;
+      if (!raw.auth || !raw.auth.passcodeHash || !raw.auth.sessionSecret) {
+        raw.auth = createDefaultAuthRecord();
+        dirty = true;
+      }
+      if (!raw.cardImages || typeof raw.cardImages !== 'object') {
+        raw.cardImages = {};
+        dirty = true;
+      }
+      if (raw.expos !== undefined) {
+        dirty = true;
+      }
+      if (dirty) {
+        this.writeState(this.hydrateState(raw));
+      } else {
+        this.syncCsvFiles(this.hydrateState(raw));
+      }
     }
+  }
+
+  readRawState() {
+    const raw = fs.readFileSync(this.dbPath, 'utf8');
+    return JSON.parse(raw);
+  }
+
+  hydrateEnquiry(enq, rawState) {
+    const categoriesById = new Map((rawState.categories || []).map((c) => [c.id, c]));
+    const categoriesByName = new Map(
+      (rawState.categories || []).map((c) => [c.name.toLowerCase(), c])
+    );
+    const salesById = new Map((rawState.salesTeam || []).map((s) => [s.id, s]));
+    const cardImages = rawState.cardImages || {};
+
+    let productCategoryIds = [];
+    let productCategories = [];
+    if (Array.isArray(enq.productCategoryIds) && enq.productCategoryIds.length > 0) {
+      productCategoryIds = [...new Set(enq.productCategoryIds)];
+      productCategories = productCategoryIds
+        .map((id) => categoriesById.get(id)?.name || id)
+        .filter(Boolean);
+    } else if (Array.isArray(enq.productCategories)) {
+      productCategories = [...new Set(enq.productCategories)];
+      productCategoryIds = productCategories
+        .map((name) => categoriesByName.get(String(name).toLowerCase())?.id)
+        .filter(Boolean);
+    }
+
+    const assignedSalespersonId = enq.assignedSalespersonId || '';
+    const sp = assignedSalespersonId ? salesById.get(assignedSalespersonId) : null;
+    const assignedSalesperson = sp ? sp.name : enq.assignedSalesperson || '';
+
+    const frontCardImage = enq.frontCardImageId
+      ? cardImages[enq.frontCardImageId] || ''
+      : enq.frontCardImage || '';
+    const backCardImage = enq.backCardImageId
+      ? cardImages[enq.backCardImageId] || ''
+      : enq.backCardImage || '';
+
+    const hydrated = {
+      ...enq,
+      expoName: enq.expoName || FIXED_EXPO_NAME,
+      frontCardImage,
+      backCardImage,
+      productCategoryIds,
+      productCategories,
+      assignedSalespersonId,
+      assignedSalesperson,
+    };
+    delete hydrated.frontCardImageId;
+    delete hydrated.backCardImageId;
+    return hydrated;
+  }
+
+  hydrateState(raw) {
+    return {
+      categories: raw.categories || [],
+      salesTeam: raw.salesTeam || [],
+      cardImages: raw.cardImages || {},
+      enquiries: (raw.enquiries || []).map((e) => this.hydrateEnquiry(e, raw)),
+      auth: raw.auth || createDefaultAuthRecord(),
+      settings: raw.settings || { sheetsWebhookUrl: '' },
+    };
+  }
+
+  normalizeStateForStorage(state) {
+    const categories = state.categories || [];
+    const categoriesByName = new Map(categories.map((c) => [c.name.toLowerCase(), c]));
+    const existingImages = { ...(state.cardImages || {}) };
+    const nextCardImages = {};
+
+    const storeImage = (dataUrl) => {
+      const clean = String(dataUrl || '').trim();
+      if (!clean) return '';
+      const id = hashImageDataUrl(clean);
+      nextCardImages[id] = clean;
+      return id;
+    };
+
+    const normalizedEnquiries = (state.enquiries || []).map((enq) => {
+      const frontRaw = enq.frontCardImage || (enq.frontCardImageId ? existingImages[enq.frontCardImageId] : '');
+      const backRaw = enq.backCardImage || (enq.backCardImageId ? existingImages[enq.backCardImageId] : '');
+      const frontCardImageId = storeImage(frontRaw);
+      const backCardImageId = storeImage(backRaw);
+
+      let productCategoryIds = [];
+      if (Array.isArray(enq.productCategoryIds) && enq.productCategoryIds.length > 0) {
+        productCategoryIds = [...new Set(enq.productCategoryIds)];
+      } else if (Array.isArray(enq.productCategories)) {
+        productCategoryIds = [
+          ...new Set(
+            enq.productCategories
+              .map((name) => categoriesByName.get(String(name).toLowerCase())?.id)
+              .filter(Boolean)
+          ),
+        ];
+      }
+
+      const record = {
+        enquiryId: enq.enquiryId,
+        expoName: enq.expoName || FIXED_EXPO_NAME,
+        enquiryDate: enq.enquiryDate,
+        ...(frontCardImageId ? { frontCardImageId } : {}),
+        ...(backCardImageId ? { backCardImageId } : {}),
+        companyName: enq.companyName,
+        contactPerson: enq.contactPerson,
+        designation: enq.designation || '',
+        mobile: enq.mobile,
+        email: enq.email || '',
+        location: enq.location || '',
+        stateRegion: enq.stateRegion || '',
+        website: enq.website || '',
+        mobileVerified: Boolean(enq.mobileVerified),
+        emailVerified: Boolean(enq.emailVerified),
+        cardVerified: Boolean(enq.cardVerified),
+        productCategoryIds,
+        enquiryRemarks: enq.enquiryRemarks || '',
+        visitPriority: enq.visitPriority,
+        tentativeVisitDate: enq.tentativeVisitDate || '',
+        assignedSalespersonId: enq.assignedSalespersonId || '',
+        enquiryStatus: enq.enquiryStatus,
+        followUpRemarks: enq.followUpRemarks || '',
+        followUpHistory: Array.isArray(enq.followUpHistory) ? enq.followUpHistory : [],
+        createdAt: enq.createdAt,
+        updatedAt: enq.updatedAt,
+      };
+      return record;
+    });
+
+    return {
+      categories,
+      salesTeam: state.salesTeam || [],
+      cardImages: nextCardImages,
+      enquiries: normalizedEnquiries,
+      auth: state.auth || createDefaultAuthRecord(),
+      settings: state.settings || { sheetsWebhookUrl: '' },
+    };
+  }
+
+  readState() {
+    const raw = this.readRawState();
+    return this.hydrateState(raw);
+  }
+
+  writeState(state) {
+    const normalized = this.normalizeStateForStorage(state);
+    fs.writeFileSync(this.dbPath, JSON.stringify(normalized, null, 2), 'utf8');
+    this.syncCsvFiles(this.hydrateState(normalized));
+  }
+
+  getAuthInfo() {
+    const raw = this.readRawState();
+    const auth = raw.auth || createDefaultAuthRecord();
+    return {
+      username: auth.username,
+      version: Number(auth.version || 1),
+      isDefaultPasscode: Boolean(auth.isDefault),
+      sessionSecret: AUTH_SECRET || auth.sessionSecret,
+    };
+  }
+
+  verifyLogin(username, passcode) {
+    const raw = this.readRawState();
+    const auth = raw.auth || createDefaultAuthRecord();
+    const cleanUser = normalizeText(username);
+    const expectedUser = normalizeText(auth.username);
+    if (!cleanUser || cleanUser !== expectedUser || !verifyPasscode(passcode, auth.salt, auth.passcodeHash)) {
+      const err = new Error('Invalid username or passcode.');
+      err.statusCode = 401;
+      throw err;
+    }
+    return {
+      username: auth.username,
+      version: Number(auth.version || 1),
+      isDefaultPasscode: Boolean(auth.isDefault),
+    };
+  }
+
+  changePasscode({ currentPasscode, newPasscode, newUsername }) {
+    const state = this.readState();
+    const auth = state.auth || createDefaultAuthRecord();
+    if (!verifyPasscode(currentPasscode, auth.salt, auth.passcodeHash)) {
+      const err = new Error('Current passcode is incorrect.');
+      err.statusCode = 401;
+      throw err;
+    }
+    const cleanNewPasscode = String(newPasscode || '');
+    if (cleanNewPasscode.length < 6) {
+      const err = new Error('New passcode must be at least 6 characters long.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const cleanUsername =
+      newUsername !== undefined && String(newUsername).trim()
+        ? String(newUsername).trim()
+        : auth.username;
+    if (cleanUsername.length < 2) {
+      const err = new Error('Username must be at least 2 characters long.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const { salt, hash } = hashPasscode(cleanNewPasscode);
+    state.auth = {
+      ...auth,
+      username: cleanUsername,
+      salt,
+      passcodeHash: hash,
+      version: Number(auth.version || 1) + 1,
+      isDefault: false,
+      updatedAt: new Date().toISOString(),
+    };
+    this.writeState(state);
+    return {
+      username: state.auth.username,
+      version: state.auth.version,
+      isDefaultPasscode: false,
+    };
   }
 
   getSheetsWebhookUrl() {
@@ -95,17 +362,8 @@ class ExpoStore {
     return clean;
   }
 
-  readState() {
-    const raw = fs.readFileSync(this.dbPath, 'utf8');
-    return JSON.parse(raw);
-  }
-
-  writeState(state) {
-    fs.writeFileSync(this.dbPath, JSON.stringify(state, null, 2), 'utf8');
-    this.syncCsvFiles(state);
-  }
-
   buildEnquiryCategoriesLinkTable(state) {
+    const categoryById = new Map(state.categories.map((c) => [c.id, c]));
     const categoryByName = new Map(
       state.categories.map((c) => [c.name.toLowerCase(), c])
     );
@@ -113,12 +371,12 @@ class ExpoStore {
     for (const enq of state.enquiries) {
       const cats = Array.isArray(enq.productCategories) ? enq.productCategories : [];
       for (const catName of cats) {
-        const master = categoryByName.get(String(catName).toLowerCase());
+        const master = categoryByName.get(String(catName).toLowerCase()) || categoryById.get(catName);
         links.push({
           'Link ID': `${enq.enquiryId}__${master ? master.id : catName.replace(/\s+/g, '_').toUpperCase()}`,
           'Enquiry ID': enq.enquiryId,
           'Category ID': master ? master.id : '',
-          'Category Name': catName,
+          'Category Name': master ? master.name : catName,
           'Expo Name': enq.expoName,
           'Enquiry Date': enq.enquiryDate,
           'Visit Priority': enq.visitPriority,
@@ -238,10 +496,6 @@ class ExpoStore {
 
   getBootstrap() {
     const state = this.readState();
-    const expoSet = new Set(state.expos || []);
-    for (const enq of state.enquiries) {
-      if (enq.expoName) expoSet.add(enq.expoName);
-    }
     return {
       categories: state.categories,
       salesTeam: state.salesTeam,
@@ -310,6 +564,28 @@ class ExpoStore {
       }
     }
     return matches;
+  }
+
+  findExactDuplicateEnquiry(state, { mobile, email, expoName, excludeEnquiryId }) {
+    const normPhone = normalizePhone(mobile);
+    const normEmail = normalizeText(email);
+    const targetExpo = expoName || FIXED_EXPO_NAME;
+
+    for (const enq of state.enquiries) {
+      if (excludeEnquiryId && enq.enquiryId === excludeEnquiryId) continue;
+      if ((enq.expoName || FIXED_EXPO_NAME) !== targetExpo) continue;
+      const matchedOn = [];
+      if (normPhone && normPhone.length >= 8 && normalizePhone(enq.mobile) === normPhone) {
+        matchedOn.push('Mobile Number');
+      }
+      if (normEmail && normalizeText(enq.email) === normEmail) {
+        matchedOn.push('Email Address');
+      }
+      if (matchedOn.length > 0) {
+        return { enquiry: enq, matchedOn };
+      }
+    }
+    return null;
   }
 
   listEnquiries(filters = {}) {
@@ -440,6 +716,79 @@ class ExpoStore {
     return errors;
   }
 
+  mergeIntoExistingEnquiry(state, existingEnq, payload, matchedOn) {
+    const now = new Date().toISOString();
+    const index = state.enquiries.findIndex((e) => e.enquiryId === existingEnq.enquiryId);
+    const updated = { ...existingEnq };
+
+    const fillIfEmpty = ['designation', 'email', 'location', 'website', 'frontCardImage', 'backCardImage'];
+    for (const field of fillIfEmpty) {
+      if (!updated[field] && payload[field]) {
+        updated[field] = String(payload[field]).trim();
+      }
+    }
+    if (!updated.stateRegion) {
+      updated.stateRegion =
+        String(payload.stateRegion || '').trim() || inferStateRegion(updated.location || payload.location);
+    }
+
+    const categoriesByName = new Map(state.categories.map((c) => [c.name.toLowerCase(), c]));
+    const existingIds = new Set(updated.productCategoryIds || []);
+    const incomingCats = Array.isArray(payload.productCategories) ? payload.productCategories : [];
+    for (const name of incomingCats) {
+      const master = categoriesByName.get(String(name).toLowerCase());
+      if (master) existingIds.add(master.id);
+    }
+    updated.productCategoryIds = Array.from(existingIds);
+    delete updated.productCategories;
+
+    if ((PRIORITY_RANK[payload.visitPriority] || 0) > (PRIORITY_RANK[updated.visitPriority] || 0)) {
+      updated.visitPriority = payload.visitPriority;
+    }
+
+    if (payload.tentativeVisitDate && !updated.tentativeVisitDate) {
+      updated.tentativeVisitDate = payload.tentativeVisitDate;
+      if (updated.enquiryStatus === 'New' || updated.enquiryStatus === 'Assigned') {
+        updated.enquiryStatus = 'Visit Planned';
+      }
+    }
+    if (payload.assignedSalespersonId && !updated.assignedSalespersonId) {
+      updated.assignedSalespersonId = payload.assignedSalespersonId;
+      if (updated.enquiryStatus === 'New') {
+        updated.enquiryStatus = 'Assigned';
+      }
+    }
+    if (payload.cardVerified) {
+      updated.cardVerified = true;
+    }
+
+    const incomingRemarks = String(payload.enquiryRemarks || '').trim();
+    if (incomingRemarks && !normalizeText(updated.enquiryRemarks).includes(normalizeText(incomingRemarks))) {
+      updated.enquiryRemarks = [updated.enquiryRemarks, incomingRemarks].filter(Boolean).join('\n');
+    }
+
+    const noteText =
+      String(payload.followUpRemarks || '').trim() ||
+      `Merged duplicate capture (matched on ${matchedOn.join(', ')}).`;
+    updated.followUpRemarks = noteText;
+    const history = Array.isArray(updated.followUpHistory) ? [...updated.followUpHistory] : [];
+    history.push({
+      timestamp: now,
+      actor: payload.capturedBy || 'Expo Booth Rep',
+      status: updated.enquiryStatus,
+      note: noteText,
+    });
+    updated.followUpHistory = history;
+    updated.updatedAt = now;
+
+    state.enquiries[index] = updated;
+    this.writeState(state);
+    return {
+      ...this.getEnquiry(updated.enquiryId),
+      mergedIntoExisting: true,
+    };
+  }
+
   createEnquiry(payload) {
     const state = this.readState();
     const errors = this.validateEnquiryPayload(payload, state, true);
@@ -450,15 +799,40 @@ class ExpoStore {
       throw err;
     }
 
+    const expoName = FIXED_EXPO_NAME;
+    const dup = this.findExactDuplicateEnquiry(state, {
+      mobile: payload.mobile,
+      email: payload.email,
+      expoName,
+    });
+    if (dup) {
+      if (payload.duplicateAction === 'merge') {
+        return this.mergeIntoExistingEnquiry(state, dup.enquiry, payload, dup.matchedOn);
+      }
+      const err = new Error(
+        `Duplicate enquiry blocked: ${dup.enquiry.enquiryId} (${dup.enquiry.companyName}) already exists with matching ${dup.matchedOn.join(' & ')}.`
+      );
+      err.statusCode = 409;
+      err.code = 'DUPLICATE_ENQUIRY';
+      err.duplicate = {
+        enquiryId: dup.enquiry.enquiryId,
+        companyName: dup.enquiry.companyName,
+        contactPerson: dup.enquiry.contactPerson,
+        mobile: dup.enquiry.mobile,
+        email: dup.enquiry.email,
+        enquiryStatus: dup.enquiry.enquiryStatus,
+        matchedOn: dup.matchedOn,
+      };
+      throw err;
+    }
+
     const enquiryId = this.generateEnquiryId(state, payload.enquiryDate);
     const now = new Date().toISOString();
 
-    let assignedSalespersonId = payload.assignedSalespersonId || '';
-    let assignedSalesperson = '';
-    if (assignedSalespersonId) {
-      const sp = state.salesTeam.find((s) => s.id === assignedSalespersonId);
-      assignedSalesperson = sp ? sp.name : '';
-    }
+    const assignedSalespersonId = payload.assignedSalespersonId || '';
+    const sp = assignedSalespersonId
+      ? state.salesTeam.find((s) => s.id === assignedSalespersonId)
+      : null;
 
     let enquiryStatus = payload.enquiryStatus;
     if (!enquiryStatus) {
@@ -471,10 +845,14 @@ class ExpoStore {
       }
     }
 
-    const expoName = FIXED_EXPO_NAME;
-    if (!state.expos.includes(expoName)) {
-      state.expos.push(expoName);
-    }
+    const categoriesByName = new Map(state.categories.map((c) => [c.name.toLowerCase(), c]));
+    const productCategoryIds = [
+      ...new Set(
+        (payload.productCategories || [])
+          .map((name) => categoriesByName.get(String(name).toLowerCase())?.id)
+          .filter(Boolean)
+      ),
+    ];
 
     const record = {
       enquiryId,
@@ -493,12 +871,11 @@ class ExpoStore {
       mobileVerified: Boolean(payload.mobileVerified),
       emailVerified: Boolean(payload.emailVerified),
       cardVerified: Boolean(payload.cardVerified),
-      productCategories: [...new Set(payload.productCategories)],
+      productCategoryIds,
       enquiryRemarks: String(payload.enquiryRemarks || '').trim(),
       visitPriority: payload.visitPriority,
       tentativeVisitDate: payload.tentativeVisitDate || '',
       assignedSalespersonId,
-      assignedSalesperson,
       enquiryStatus,
       followUpRemarks: String(payload.followUpRemarks || '').trim(),
       followUpHistory: [
@@ -508,7 +885,7 @@ class ExpoStore {
           status: enquiryStatus,
           note:
             String(payload.followUpRemarks || '').trim() ||
-            `Enquiry captured at ${expoName}${assignedSalesperson ? ` and assigned to ${assignedSalesperson}` : ''}.`,
+            `Enquiry captured at ${expoName}${sp ? ` and assigned to ${sp.name}` : ''}.`,
         },
       ],
       createdAt: now,
@@ -517,7 +894,7 @@ class ExpoStore {
 
     state.enquiries.push(record);
     this.writeState(state);
-    return record;
+    return this.getEnquiry(enquiryId);
   }
 
   updateEnquiry(enquiryId, payload) {
@@ -535,6 +912,23 @@ class ExpoStore {
       const err = new Error('Validation failed');
       err.statusCode = 400;
       err.errors = errors;
+      throw err;
+    }
+
+    const nextMobile = payload.mobile !== undefined ? payload.mobile : existing.mobile;
+    const nextEmail = payload.email !== undefined ? payload.email : existing.email;
+    const dup = this.findExactDuplicateEnquiry(state, {
+      mobile: nextMobile,
+      email: nextEmail,
+      expoName: payload.expoName || existing.expoName,
+      excludeEnquiryId: enquiryId,
+    });
+    if (dup) {
+      const err = new Error(
+        `Update would duplicate ${dup.enquiry.enquiryId} (${dup.enquiry.companyName}) on ${dup.matchedOn.join(' & ')}.`
+      );
+      err.statusCode = 409;
+      err.code = 'DUPLICATE_ENQUIRY';
       throw err;
     }
 
@@ -576,19 +970,28 @@ class ExpoStore {
       updated.cardVerified = Boolean(payload.cardVerified);
     }
     if (payload.productCategories !== undefined) {
-      updated.productCategories = [...new Set(payload.productCategories)];
+      const categoriesByName = new Map(state.categories.map((c) => [c.name.toLowerCase(), c]));
+      updated.productCategoryIds = [
+        ...new Set(
+          payload.productCategories
+            .map((name) => categoriesByName.get(String(name).toLowerCase())?.id)
+            .filter(Boolean)
+        ),
+      ];
+      delete updated.productCategories;
     }
     if (payload.visitPriority !== undefined) {
       updated.visitPriority = payload.visitPriority;
     }
 
+    let nextSalespersonName = existing.assignedSalesperson || '';
     if (payload.assignedSalespersonId !== undefined) {
       updated.assignedSalespersonId = payload.assignedSalespersonId || '';
       if (updated.assignedSalespersonId) {
         const sp = state.salesTeam.find((s) => s.id === updated.assignedSalespersonId);
-        updated.assignedSalesperson = sp ? sp.name : '';
+        nextSalespersonName = sp ? sp.name : '';
       } else {
-        updated.assignedSalesperson = '';
+        nextSalespersonName = '';
       }
     }
 
@@ -622,10 +1025,10 @@ class ExpoStore {
           : 'Visit Date cleared'
       );
     }
-    if (updated.assignedSalesperson !== existing.assignedSalesperson) {
+    if (nextSalespersonName !== (existing.assignedSalesperson || '')) {
       changedSummary.push(
-        updated.assignedSalesperson
-          ? `Assigned → ${updated.assignedSalesperson}`
+        nextSalespersonName
+          ? `Assigned → ${nextSalespersonName}`
           : 'Unassigned'
       );
     }
@@ -640,7 +1043,7 @@ class ExpoStore {
         : [];
       history.push({
         timestamp: now,
-        actor: payload.updatedBy || updated.assignedSalesperson || 'Sales Team',
+        actor: payload.updatedBy || nextSalespersonName || 'Sales Team',
         status: updated.enquiryStatus,
         note: [changedSummary.join(' · '), newNote].filter(Boolean).join(' — '),
       });
@@ -650,7 +1053,7 @@ class ExpoStore {
     updated.updatedAt = now;
     state.enquiries[index] = updated;
     this.writeState(state);
-    return updated;
+    return this.getEnquiry(enquiryId);
   }
 
   deleteEnquiry(enquiryId) {
@@ -674,14 +1077,21 @@ class ExpoStore {
       err.statusCode = 400;
       throw err;
     }
-    if (state.categories.some((c) => c.name.toLowerCase() === cleanName.toLowerCase())) {
+    if (state.categories.some((c) => normalizeText(c.name) === normalizeText(cleanName))) {
       const err = new Error('Category already exists');
       err.statusCode = 409;
       throw err;
     }
-    const nextNum = state.categories.length + 1;
+    let maxNum = 0;
+    for (const c of state.categories) {
+      const m = String(c.id || '').match(/^CAT-(\d+)$/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n > maxNum) maxNum = n;
+      }
+    }
     const category = {
-      id: `CAT-${String(nextNum).padStart(2, '0')}`,
+      id: `CAT-${String(maxNum + 1).padStart(2, '0')}`,
       name: cleanName,
       description: String(description || '').trim(),
       active: true,
@@ -699,8 +1109,23 @@ class ExpoStore {
       err.statusCode = 404;
       throw err;
     }
-    if (patch.name !== undefined && String(patch.name).trim()) {
-      cat.name = String(patch.name).trim();
+    if (patch.name !== undefined) {
+      const cleanName = String(patch.name).trim();
+      if (!cleanName) {
+        const err = new Error('Category name is required');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (
+        state.categories.some(
+          (c) => c.id !== id && normalizeText(c.name) === normalizeText(cleanName)
+        )
+      ) {
+        const err = new Error('Category already exists');
+        err.statusCode = 409;
+        throw err;
+      }
+      cat.name = cleanName;
     }
     if (patch.description !== undefined) {
       cat.description = String(patch.description).trim();
@@ -710,6 +1135,59 @@ class ExpoStore {
     }
     this.writeState(state);
     return cat;
+  }
+
+  deleteCategory(id) {
+    const state = this.readState();
+    const idx = state.categories.findIndex((c) => c.id === id);
+    if (idx === -1) {
+      const err = new Error('Category not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    const [removed] = state.categories.splice(idx, 1);
+    for (const enq of state.enquiries) {
+      if (Array.isArray(enq.productCategoryIds)) {
+        enq.productCategoryIds = enq.productCategoryIds.filter((cid) => cid !== id);
+      }
+      if (Array.isArray(enq.productCategories)) {
+        enq.productCategories = enq.productCategories.filter(
+          (name) => normalizeText(name) !== normalizeText(removed.name)
+        );
+      }
+    }
+    this.writeState(state);
+    return removed;
+  }
+
+  assertUniqueSalesperson(state, { name, email, phone, region }, excludeId = '') {
+    const normEmail = normalizeText(email);
+    const normPhone = normalizePhone(phone);
+    const normName = normalizeText(name);
+    const normRegion = normalizeText(region || 'Pan India');
+
+    for (const s of state.salesTeam) {
+      if (excludeId && s.id === excludeId) continue;
+      if (normEmail && normalizeText(s.email) === normEmail) {
+        const err = new Error(`Salesperson with email "${email}" already exists (${s.id}).`);
+        err.statusCode = 409;
+        throw err;
+      }
+      if (normPhone && normPhone.length >= 8 && normalizePhone(s.phone) === normPhone) {
+        const err = new Error(`Salesperson with phone "${phone}" already exists (${s.id}).`);
+        err.statusCode = 409;
+        throw err;
+      }
+      if (
+        normName &&
+        normalizeText(s.name) === normName &&
+        normalizeText(s.region || 'Pan India') === normRegion
+      ) {
+        const err = new Error(`Salesperson "${name}" already exists in ${region || 'Pan India'} (${s.id}).`);
+        err.statusCode = 409;
+        throw err;
+      }
+    }
   }
 
   addSalesperson({ name, email, phone, region }) {
@@ -725,6 +1203,16 @@ class ExpoStore {
       err.statusCode = 400;
       throw err;
     }
+    const cleanEmail = String(email || '').trim();
+    const cleanPhone = String(phone || '').trim();
+    const cleanRegion = String(region || '').trim() || 'Pan India';
+    this.assertUniqueSalesperson(state, {
+      name: cleanName,
+      email: cleanEmail,
+      phone: cleanPhone,
+      region: cleanRegion,
+    });
+
     let maxNum = 0;
     for (const s of state.salesTeam) {
       const m = String(s.id || '').match(/^SP-(\d+)$/);
@@ -737,9 +1225,9 @@ class ExpoStore {
     const person = {
       id: `SP-${String(nextNum).padStart(2, '0')}`,
       name: cleanName,
-      email: String(email || '').trim(),
-      phone: String(phone || '').trim(),
-      region: String(region || '').trim() || 'Pan India',
+      email: cleanEmail,
+      phone: cleanPhone,
+      region: cleanRegion,
       active: true,
     };
     state.salesTeam.push(person);
@@ -755,19 +1243,31 @@ class ExpoStore {
       err.statusCode = 404;
       throw err;
     }
-    if (patch.name !== undefined && String(patch.name).trim()) {
-      sp.name = String(patch.name).trim();
-    }
+    const nextName =
+      patch.name !== undefined && String(patch.name).trim() ? String(patch.name).trim() : sp.name;
+    let nextEmail = sp.email;
     if (patch.email !== undefined) {
       if (patch.email && !isValidEmail(patch.email)) {
         const err = new Error('Invalid salesperson email');
         err.statusCode = 400;
         throw err;
       }
-      sp.email = String(patch.email).trim();
+      nextEmail = String(patch.email).trim();
     }
-    if (patch.phone !== undefined) sp.phone = String(patch.phone).trim();
-    if (patch.region !== undefined) sp.region = String(patch.region).trim();
+    const nextPhone = patch.phone !== undefined ? String(patch.phone).trim() : sp.phone;
+    const nextRegion =
+      patch.region !== undefined ? String(patch.region).trim() || 'Pan India' : sp.region;
+
+    this.assertUniqueSalesperson(
+      state,
+      { name: nextName, email: nextEmail, phone: nextPhone, region: nextRegion },
+      id
+    );
+
+    sp.name = nextName;
+    sp.email = nextEmail;
+    sp.phone = nextPhone;
+    sp.region = nextRegion;
     if (patch.active !== undefined) sp.active = Boolean(patch.active);
     this.writeState(state);
     return sp;

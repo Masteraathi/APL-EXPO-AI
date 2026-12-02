@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -7,7 +7,51 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Authentication Gate (Main UI stays hidden & inaccessible until logged in) -->
+  <section id="authGate" class="auth-gate" aria-label="User Sign In">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark">APL</div>
+        <div class="auth-brand-text">
+          <h1 class="auth-title">APL EXPO AI</h1>
+          <p class="auth-sub">IMTEX-2027 Expo Lead System</p>
+        </div>
+        <button type="button" class="btn btn-outline btn-sm theme-toggle-btn" data-theme-toggle aria-label="Toggle color theme">
+          <span class="theme-icon" aria-hidden="true"></span>
+          <span class="theme-label">Dark</span>
+        </button>
+      </div>
+
+      <div class="auth-intro">
+        <h2>Team Sign In</h2>
+        <p class="muted small">Sign in with your team credentials to capture enquiries, scan visiting cards, and manage follow-ups.</p>
+      </div>
+
+      <div id="loginError" class="banner banner-danger hidden" role="alert">
+        <span id="loginErrorText">Invalid username or passcode.</span>
+      </div>
+
+      <form id="loginForm" class="auth-form" novalidate>
+        <div class="field">
+          <label for="loginUsername">Username</label>
+          <input id="loginUsername" name="username" type="text" autocomplete="username" placeholder="e.g., admin" required />
+        </div>
+        <div class="field">
+          <label for="loginPasscode">Passcode / Password</label>
+          <div class="passcode-input-wrap">
+            <input id="loginPasscode" name="passcode" type="password" autocomplete="current-password" placeholder="Enter passcode" required />
+            <button type="button" class="btn btn-ghost btn-sm passcode-toggle" id="toggleLoginPasscodeBtn" aria-label="Show or hide passcode">Show</button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block btn-lg" id="loginSubmitBtn">
+          Sign In to Workspace
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <div id="appShell" class="app-shell hidden" aria-hidden="true">
     <!-- Desktop Sidebar -->
     <aside class="sidebar" aria-label="Primary Navigation">
       <div class="brand-block">
@@ -47,6 +91,16 @@
       </nav>
 
       <div class="sidebar-footer">
+        <div class="sidebar-user-row">
+          <span class="sidebar-user-name" id="sidebarUserLabel">Signed in</span>
+          <div class="sidebar-footer-btns">
+            <button type="button" class="btn btn-ghost btn-sm sidebar-theme-btn theme-toggle-btn" data-theme-toggle aria-label="Toggle color theme">
+              <span class="theme-icon" aria-hidden="true"></span>
+              <span class="theme-label">Dark</span>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm sidebar-logout-btn" id="logoutBtn">Sign Out</button>
+          </div>
+        </div>
         <div class="status-pill" id="apiStatusPill">
           <span class="dot"></span>
           <span id="apiStatusText">Checking AI Engine...</span>
@@ -66,7 +120,14 @@
             <div class="brand-sub sm" id="mobileHeaderSub">Expo Enquiry Capture</div>
           </div>
         </div>
-        <div class="mobile-status-chip" id="mobileAiChip">AI Ready</div>
+        <div class="mobile-header-actions">
+          <button type="button" class="btn btn-ghost btn-sm mobile-theme-btn theme-toggle-btn" data-theme-toggle aria-label="Toggle color theme">
+            <span class="theme-icon" aria-hidden="true"></span>
+            <span class="theme-label">Dark</span>
+          </button>
+          <div class="mobile-status-chip" id="mobileAiChip">AI Ready</div>
+          <button type="button" class="btn btn-ghost btn-sm mobile-logout-btn" id="mobileLogoutBtn">Sign Out</button>
+        </div>
       </header>
 
       <main class="content">
@@ -208,7 +269,10 @@
                     <strong>Existing Customer Lead Detected</strong>
                     <p id="duplicateAlertText"></p>
                   </div>
-                  <button type="button" class="btn btn-sm btn-outline" id="inspectDuplicateBtn">View History</button>
+                  <div class="banner-actions">
+                    <button type="button" class="btn btn-sm btn-primary" id="mergeDuplicateBtn">Merge into Existing</button>
+                    <button type="button" class="btn btn-sm btn-outline" id="inspectDuplicateBtn">View History</button>
+                  </div>
                 </div>
 
                 <div class="form-grid">
@@ -563,6 +627,22 @@
               <div class="small muted mt-1" id="sheetsSyncHint">
                 Open your Google Sheet &rarr; <strong>Extensions &rarr; Apps Script</strong> &rarr; paste <code>apps-script/SheetSync.gs</code> &rarr; Deploy as Web App (Anyone) &rarr; paste URL above or set <code>GOOGLE_SHEETS_WEBHOOK_URL</code> in Vercel/.env.
               </div>
+            </div>
+
+            <div class="card span-2">
+              <div class="card-head">
+                <div>
+                  <h2>Team Access &amp; Passcode Security</h2>
+                  <p class="card-sub">Update the team login username and passcode. Changing the passcode signs out older sessions automatically.</p>
+                </div>
+                <span class="badge badge-teal" id="passcodeStatusBadge">Custom Passcode</span>
+              </div>
+              <form id="changePasscodeForm" class="inline-add-form wrap">
+                <input type="text" id="authNewUsername" placeholder="Username (e.g., admin)" required />
+                <input type="password" id="authCurrentPasscode" placeholder="Current passcode" autocomplete="current-password" required />
+                <input type="password" id="authNewPasscode" placeholder="New passcode (min 6 chars)" autocomplete="new-password" minlength="6" required />
+                <button type="submit" class="btn btn-primary btn-sm">Update Login Passcode</button>
+              </form>
             </div>
 
             <div class="card span-2">

@@ -50,10 +50,55 @@
     }
   ],
   "salesTeam": [],
-  "expos": [
-    "IMTEX-2027"
+  "cardImages": {},
+  "enquiries": [
+    {
+      "enquiryId": "APL-2026-0001",
+      "expoName": "IMTEX-2027",
+      "enquiryDate": "2026-11-28",
+      "companyName": "Kalayani forge",
+      "contactPerson": "Thiru",
+      "designation": "Maintenance",
+      "mobile": "9885632147",
+      "email": "info@gmail.com",
+      "location": "Pune",
+      "stateRegion": "Maharashtra",
+      "website": "",
+      "mobileVerified": false,
+      "emailVerified": false,
+      "cardVerified": true,
+      "productCategoryIds": [
+        "CAT-01",
+        "CAT-03",
+        "CAT-05"
+      ],
+      "enquiryRemarks": "Application: \nMachines / Equipment: \nCurrent Product / Supplier: \nExpected Monthly Volume: \nTechnical Issue / Pain Point:",
+      "visitPriority": "HIGH",
+      "tentativeVisitDate": "2026-11-14",
+      "assignedSalespersonId": "",
+      "enquiryStatus": "Visit Planned",
+      "followUpRemarks": "Se d tds",
+      "followUpHistory": [
+        {
+          "timestamp": "2026-11-28T14:11:08.865Z",
+          "actor": "admin",
+          "status": "Visit Planned",
+          "note": "Se d tds"
+        }
+      ],
+      "createdAt": "2026-11-28T14:11:08.865Z",
+      "updatedAt": "2026-11-28T14:11:08.865Z"
+    }
   ],
-  "enquiries": [],
+  "auth": {
+    "username": "admin",
+    "salt": "570388d5df704b1e43af4f503cc85dd0",
+    "passcodeHash": "dce3b895873eef6c2375a166dbb2fd44cb8d032d6bc35f842a263e9ba9849d9624eb781e4bc2af8f3617207f3cbd8c5a639002ee5b097093cd5d4f0bf1d532e1",
+    "version": 2,
+    "isDefault": false,
+    "sessionSecret": "8a8aa486dd9115fe6a30c0011fcc04a7bbd5dc274b7cb3781ccda814e0dc8272",
+    "updatedAt": "2026-11-29T06:50:34.108Z"
+  },
   "settings": {
     "sheetsWebhookUrl": ""
   }

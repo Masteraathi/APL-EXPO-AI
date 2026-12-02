@@ -7,10 +7,18 @@ const {
   GEMINI_API_KEY,
   GEMINI_MODEL,
   PRIORITY_GUIDANCE,
+  SESSION_TTL_MS,
 } = require('./config');
 const { ExpoStore } = require('./store');
 const { extractBusinessCard } = require('./geminiExtractor');
 const { buildDashboardReport } = require('./dashboardService');
+const {
+  signSessionToken,
+  verifySessionToken,
+  buildSessionCookie,
+  clearSessionCookie,
+  extractTokenFromRequest,
+} = require('./authService');
 const {
   ENQUIRY_SHEET_COLUMNS,
   syncEnquiryToSheet,
@@ -36,11 +44,12 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-function sendJson(res, statusCode, data) {
+function sendJson(res, statusCode, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -49,7 +58,9 @@ function sendError(res, error) {
   const status = error.statusCode || 500;
   sendJson(res, status, {
     error: error.message || 'Internal Server Error',
+    code: error.code || undefined,
     errors: error.errors || undefined,
+    duplicate: error.duplicate || undefined,
   });
 }
 
@@ -119,7 +130,6 @@ function serveStatic(req, res, pathname) {
   fs.readFile(resolved, (err, content) => {
     if (err) {
       if (err.code === 'ENOENT') {
-        // SPA fallback
         fs.readFile(path.join(PUBLIC_DIR, 'index.html'), (idxErr, idxContent) => {
           if (idxErr) {
             res.writeHead(404);
@@ -151,6 +161,47 @@ function resolveWebhookUrl(req, store, body) {
   );
 }
 
+function getAuthenticatedUser(req, store) {
+  const token = extractTokenFromRequest(req);
+  if (!token) return null;
+  const authInfo = store.getAuthInfo();
+  const payload = verifySessionToken(token, authInfo.sessionSecret);
+  if (!payload) return null;
+  if (Number(payload.v) !== authInfo.version) return null;
+  if (String(payload.u || '').toLowerCase() !== authInfo.username.toLowerCase()) return null;
+  return {
+    username: authInfo.username,
+    role: 'admin',
+    isDefaultPasscode: authInfo.isDefaultPasscode,
+  };
+}
+
+function requireAuth(req, store) {
+  const user = getAuthenticatedUser(req, store);
+  if (!user) {
+    const err = new Error('Authentication required. Please log in to access this resource.');
+    err.statusCode = 401;
+    err.code = 'UNAUTHORIZED';
+    throw err;
+  }
+  return user;
+}
+
+function issueSessionHeaders(user, store, req) {
+  const authInfo = store.getAuthInfo();
+  const token = signSessionToken(
+    {
+      u: user.username,
+      v: user.version || authInfo.version,
+      exp: Date.now() + SESSION_TTL_MS,
+    },
+    authInfo.sessionSecret
+  );
+  return {
+    'Set-Cookie': buildSessionCookie(token, SESSION_TTL_MS / 1000, req),
+  };
+}
+
 function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) {
   const store = new ExpoStore(dataDir);
 
@@ -166,16 +217,87 @@ function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) 
       }
 
       if (method === 'GET' && pathname === '/api/health') {
+        const user = getAuthenticatedUser(req, store);
         sendJson(res, 200, {
           ok: true,
           service: 'APL EXPO AI Web Application',
+          authenticated: Boolean(user),
           geminiConfigured: Boolean(GEMINI_API_KEY),
           geminiModel: GEMINI_MODEL,
-          googleSheetsConfigured: Boolean(store.getSheetsWebhookUrl()),
+          googleSheetsConfigured: user ? Boolean(store.getSheetsWebhookUrl()) : undefined,
           platform: process.platform,
           vercel: Boolean(process.env.VERCEL),
           storageMode: process.env.VERCEL ? 'vercel-tmp-json-csv' : 'local-json-csv',
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/me') {
+        const user = getAuthenticatedUser(req, store);
+        const authInfo = store.getAuthInfo();
+        if (!user) {
+          sendJson(res, 200, {
+            authenticated: false,
+            isDefaultPasscode: authInfo.isDefaultPasscode,
+          });
+          return;
+        }
+        sendJson(res, 200, {
+          authenticated: true,
+          user: { username: user.username, role: user.role },
+          isDefaultPasscode: user.isDefaultPasscode,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/login') {
+        const body = await readJsonBody(req);
+        const verified = store.verifyLogin(body.username, body.passcode);
+        const headers = issueSessionHeaders(verified, store, req);
+        sendJson(
+          res,
+          200,
+          {
+            authenticated: true,
+            user: { username: verified.username, role: 'admin' },
+            isDefaultPasscode: verified.isDefaultPasscode,
+          },
+          headers
+        );
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/logout') {
+        sendJson(
+          res,
+          200,
+          { ok: true, authenticated: false },
+          { 'Set-Cookie': clearSessionCookie(req) }
+        );
+        return;
+      }
+
+      // All endpoints below require a valid authenticated session
+      const currentUser = requireAuth(req, store);
+
+      if (method === 'POST' && pathname === '/api/auth/change-passcode') {
+        const body = await readJsonBody(req);
+        const updated = store.changePasscode({
+          currentPasscode: body.currentPasscode,
+          newPasscode: body.newPasscode,
+          newUsername: body.newUsername,
+        });
+        const headers = issueSessionHeaders(updated, store, req);
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            user: { username: updated.username, role: 'admin' },
+            isDefaultPasscode: false,
+          },
+          headers
+        );
         return;
       }
 
@@ -214,7 +336,10 @@ function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) 
 
       if (method === 'POST' && pathname === '/api/enquiries') {
         const body = await readJsonBody(req);
-        const created = store.createEnquiry(body);
+        const created = store.createEnquiry({
+          ...body,
+          capturedBy: body.capturedBy || currentUser.username,
+        });
         const state = store.readState();
         const googleSheetsSync = await syncEnquiryToSheet(
           created,
@@ -222,7 +347,12 @@ function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) 
           resolveWebhookUrl(req, store, body),
           sheetsFetch
         );
-        sendJson(res, 201, { enquiry: created, googleSheetsSync });
+        const statusCode = created.mergedIntoExisting ? 200 : 201;
+        sendJson(res, statusCode, {
+          enquiry: created,
+          merged: Boolean(created.mergedIntoExisting),
+          googleSheetsSync,
+        });
         return;
       }
 
@@ -245,7 +375,10 @@ function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) 
         }
         if (method === 'PATCH') {
           const body = await readJsonBody(req);
-          const updated = store.updateEnquiry(enquiryId, body);
+          const updated = store.updateEnquiry(enquiryId, {
+            ...body,
+            updatedBy: body.updatedBy || currentUser.username,
+          });
           const state = store.readState();
           const googleSheetsSync = await syncEnquiryToSheet(
             updated,
@@ -376,12 +509,19 @@ function createRequestHandler({ dataDir = DEFAULT_DATA_DIR, sheetsFetch } = {}) 
         return;
       }
 
-      if (method === 'PATCH' && pathname.startsWith('/api/master/categories/')) {
+      if (pathname.startsWith('/api/master/categories/')) {
         const id = decodeURIComponent(pathname.slice('/api/master/categories/'.length));
-        const body = await readJsonBody(req);
-        const category = store.updateCategory(id, body);
-        sendJson(res, 200, { category });
-        return;
+        if (method === 'PATCH') {
+          const body = await readJsonBody(req);
+          const category = store.updateCategory(id, body);
+          sendJson(res, 200, { category });
+          return;
+        }
+        if (method === 'DELETE') {
+          const removed = store.deleteCategory(id);
+          sendJson(res, 200, { ok: true, deletedId: removed.id });
+          return;
+        }
       }
 
       if (method === 'POST' && pathname === '/api/master/sales-team') {
